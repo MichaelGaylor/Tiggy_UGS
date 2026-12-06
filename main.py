@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QFont
 
 from gui.main_window import MainWindow
+from core import status_port
 
 _window = None
 _cleaned_up = False
@@ -43,33 +44,31 @@ def _signal_handler(signum, frame):
 
 
 def _kill_zombie_sockets():
-    """Kill any zombie Python processes holding our UDP status port (58428).
-    This prevents the common issue where a crashed TiggyUGS leaves a process
-    in CLOSE_WAIT state holding the port, blocking status updates."""
+    """Close a copy of TiggyUGS that an earlier crash left holding our UDP
+    status port (58428): with it there no status would reach this one.
+
+    Only another TiggyUGS.  Whatever else listens on that port is somebody's
+    running machine - Mach3 with the Tiggy plug-in, another sender - and is
+    left alone: connecting then says who has the port.  (Every process whose
+    line in netstat had "58428" anywhere in it used to be closed here, the
+    process number included.)"""
     if sys.platform != 'win32':
         return
+    log = logging.getLogger(__name__)
     try:
-        my_pid = os.getpid()
-        result = subprocess.run(
-            ['netstat', '-ano'],
-            capture_output=True, text=True, timeout=5)
-        for line in result.stdout.splitlines():
-            if '58428' not in line:
+        for pid, name in status_port.holders():
+            if not status_port.is_this_program(pid, name):
+                log.warning("UDP port 58428 is in use by %s (process %d): left alone",
+                            name or "another program", pid)
                 continue
-            if 'UDP' not in line and 'CLOSE_WAIT' not in line:
-                continue
-            parts = line.split()
-            if len(parts) >= 5:
-                try:
-                    pid = int(parts[-1])
-                    if pid != my_pid and pid > 0:
-                        subprocess.run(
-                            ['taskkill', '/PID', str(pid), '/F'],
-                            capture_output=True, timeout=5)
-                        logging.getLogger(__name__).info(
-                            "Killed zombie process %d holding port 58428", pid)
-                except (ValueError, subprocess.TimeoutExpired):
-                    pass
+            try:
+                subprocess.run(
+                    ['taskkill', '/PID', str(pid), '/F'],
+                    capture_output=True, timeout=5,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                log.info("Closed an earlier TiggyUGS (process %d) holding port 58428", pid)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     except Exception:
         pass
 
