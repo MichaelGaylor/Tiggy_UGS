@@ -1,14 +1,24 @@
 """
 TiggyUGS Motion Planner
 
-Converts G-code lines into motion segments for the WiFi CNC packet protocol.
-Each segment contains step counts, timing, and velocity information that the
-CNC controller firmware can execute directly.
+Reads a G-code program for the "WiFi Packet" connection, a line at a time,
+and says what the machine is to do for it: where to move and at what feed,
+what to switch, how long to wait.
+
+How fast the machine goes along the path is not decided here.  For a
+controller with protocol 1.2 the moves go to core/trajectory.py, which plans
+the speed across them; for an older controller each move becomes one segment
+that the controller takes from rest to rest (old_segment()).
+
+What a program may contain is listed at interpret().  A line this connection
+cannot do as it is written is refused with the reason (ProgramError), and the
+whole program is gone through for that before any of it is run (check()):
+nothing in a program is left out in silence.
 """
 
 import math
+import re
 import logging
-from typing import Optional
 
 from core.gcode_parser import GCodeLine
 
@@ -20,78 +30,131 @@ FLAG_LAST = 0x02
 FLAG_PROBE = 0x04
 FLAG_EXACT_STOP = 0x08
 
-# Maximum segment duration - no splitting, ESP32 handles timing internally.
-# Each G-code line becomes ONE segment to avoid flooding the buffer.
-MAX_SEGMENT_DURATION_US = 600_000_000  # 10 minutes (effectively no limit)
 # Minimum segment duration
 MIN_SEGMENT_DURATION_US = 500
-# Arc linearization tolerance in mm
-ARC_TOLERANCE_MM = 0.01
-# Minimum arc segment length in mm
-ARC_MIN_SEGMENT_MM = 0.05
-# Maximum number of arc segments (safety limit)
-ARC_MAX_SEGMENTS = 10_000
+# How far the chords of an arc may lie from it, in mm: for a planned stream...
+ARC_TOLERANCE_MM = 0.002
+# ...and for a controller that stops at the end of every chord
+ARC_TOLERANCE_OLD_MM = 0.01
+# Maximum number of chords in one arc (safety limit)
+ARC_MAX_SEGMENTS = 20_000
 # Inches to mm conversion factor
 INCH_TO_MM = 25.4
+# Positions go to the trajectory planner in 1/256 step
+SUBSTEP = 256
+UINT32_MAX = 0xFFFFFFFF
+
+AXES = "XYZABC"
+# The two axes of an arc's plane and the one along its axis, for G17, G18 and G19
+_PLANES = {'G17': (0, 1, 2), 'G18': (2, 0, 1), 'G19': (1, 2, 0)}
+_OFFSETS = "IJK"
+# The words a line may have besides G and M
+_WORDS = set("XYZABCIJKRFSPT")
+
+_NUMBER = r'[-+]?(?:\d+\.?\d*|\.\d+)'
+_WORD_RE = re.compile(r'([A-Z])\s*(' + _NUMBER + r')')
+_LINE_RE = re.compile(r'^(?:\s*[A-Z]\s*' + _NUMBER + r')+\s*$')
+
+# Codes that are known and are not done by this connection, with what they are
+_NOT_DONE = {}
+for _c in ('G41', 'G41.1', 'G42', 'G42.1'):
+    _NOT_DONE[_c] = "cutter radius compensation"
+for _c in ('G43', 'G43.1', 'G43.2'):
+    _NOT_DONE[_c] = "tool length offset: TiggyUGS keeps no tool table, set Z zero with the tool that cuts"
+for _c in ('G55', 'G56', 'G57', 'G58', 'G59', 'G59.1', 'G59.2', 'G59.3'):
+    _NOT_DONE[_c] = "there is one work zero only, G54"
+for _c in ('G73', 'G81', 'G82', 'G83', 'G84', 'G85', 'G86', 'G87', 'G88', 'G89'):
+    _NOT_DONE[_c] = "drilling cycle"
+for _c in ('G38.2', 'G38.3', 'G38.4', 'G38.5'):
+    _NOT_DONE[_c] = "probing"
+for _c in ('G33', 'G33.1', 'G76'):
+    _NOT_DONE[_c] = "threading"
+for _c in ('G28.1', 'G30', 'G30.1'):
+    _NOT_DONE[_c] = "stored positions"
+_NOT_DONE.update({
+    'G10': "setting offsets from the program",
+    'G92.3': "bringing back a G92 offset",
+    'G95': "feed per revolution",
+    'G96': "constant surface speed",
+})
+del _c
 
 
-def _clamp(value, lo, hi):
-    return max(lo, min(hi, value))
+class ProgramError(ValueError):
+    """A line of the program that cannot be run as it is written."""
+
+
+def _code(letter, value):
+    """G1, G38.2, M30: a code as it is named here, whatever way it was written (G01, G1.0)."""
+    if value == int(value):
+        return "%s%d" % (letter, int(value))
+    return "%s%s" % (letter, ("%.2f" % value).rstrip('0'))
 
 
 class MotionPlanner:
-    """Converts G-code moves into motion segments for the WiFi CNC packet protocol.
+    """Reads G-code lines and says what the machine is to do for them.
 
-    The planner maintains machine state (position, modes) and produces
-    motion segment dicts that can be serialized into binary packets.
+    Before a program, begin_run() tells it where the machine stands; then
+    interpret() takes the lines one after another.
     """
 
     def __init__(self):
-        # Current machine position in mm (X, Y, Z, A, B, C)
-        self.position = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-
-        # Machine configuration (per axis, indexed 0=X, 1=Y, 2=Z, 3=A, 4=B, 5=C)
+        # The controller's settings, per axis (0=X, 1=Y, 2=Z, 3=A, 4=B, 5=C).
+        # The sender sets them from what the controller holds before a program.
         self.steps_per_mm = [800.0, 800.0, 800.0, 800.0, 800.0, 800.0]
         self.max_rate = [20000, 20000, 20000, 20000, 20000, 20000]   # steps/sec
         self.acceleration = [5000, 5000, 5000, 5000, 5000, 5000]     # steps/sec^2
 
-        # Modal state
-        self.absolute_mode = True   # G90 vs G91
-        self.feed_rate = 1000.0     # mm/min (F word)
-        self.rapid_rate = 5000.0    # mm/min for G0 moves
-        self.feed_override_pct = 100  # Feed override percentage (1-200)
-        self.metric = True          # G21 (mm) vs G20 (inch)
-        self.spindle_speed = 0.0    # S word
-        self.spindle_on = False
-        self.spindle_dir = 0       # 0=off, 1=CW, 2=CCW
-        self.coolant_state = 0     # 0=off, 1=flood, 2=mist
-        self._io_changed = False   # flag for IO update needed
-        self.motion_mode = 'G0'     # active modal motion: G0, G1, G2, G3
+        self.feed_override_pct = 100    # used for a controller without the planned stream
+        self.arc_tolerance = ARC_TOLERANCE_MM
 
-        # Work coordinate offsets (G54-G59) - simplified: just one active set
+        # Where the work zero is in the machine's coordinates, mm (the main
+        # window's work offsets); G92 moves the program's zero on from there.
         self.work_offset = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        self._g92 = [0.0] * 6
+
+        # Where the program is: in its own coordinates (mm, degrees) and, the
+        # same place, in the controller's (1/256 step)
+        self.position = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        self._machine = [0] * 6
+        self._old_steps = [0] * 6       # whole steps, for a controller without the stream
+
+        self.spindle_speed = 0.0        # S word
+        self.spindle_dir = 0            # 0=off, 1=CW, 2=CCW
+        self.coolant_state = 0          # bit 0 = flood (M8), bit 1 = mist (M7)
+        self.tool = 0
 
         # Segment counter
         self.segment_id = 0
+        self._modes_reset()
+
+    def _modes_reset(self):
+        """The state a program starts in."""
+        self.motion_mode = 'G0'         # G0, G1, G2, G3 or G80 (none)
+        self.plane = 'G17'
+        self.absolute_mode = True       # G90 / G91
+        self.arc_absolute = False       # G90.1 / G91.1
+        self.metric = True              # G21 / G20
+        self.inverse_time = False       # G93 / G94
+        self.exact_stop = False         # G61 / G64
+        self.feed_rate = None           # F as it was written, and whether in inches
+        self._feed_inch = False
+        self._g92 = [0.0] * 6
 
     def reset(self):
         """Reset planner to initial state."""
+        self._modes_reset()
         self.position = [0.0] * 6
-        self.absolute_mode = True
-        self.feed_rate = 1000.0
-        self.rapid_rate = 5000.0
-        self.metric = True
+        self._machine = [0] * 6
+        self._old_steps = [0] * 6
         self.spindle_speed = 0.0
-        self.spindle_on = False
         self.spindle_dir = 0
         self.coolant_state = 0
-        self._io_changed = False
-        self.motion_mode = 'G0'
+        self.tool = 0
         self.work_offset = [0.0] * 6
         self.segment_id = 0
 
-    def configure(self, steps_per_mm=None, max_rate=None, acceleration=None,
-                  rapid_rate=None):
+    def configure(self, steps_per_mm=None, max_rate=None, acceleration=None):
         """Update machine configuration parameters."""
         if steps_per_mm is not None:
             for i, v in enumerate(steps_per_mm[:6]):
@@ -102,530 +165,447 @@ class MotionPlanner:
         if acceleration is not None:
             for i, v in enumerate(acceleration[:6]):
                 self.acceleration[i] = int(v)
-        if rapid_rate is not None:
-            self.rapid_rate = float(rapid_rate)
 
-    def process_line(self, gcode_line: GCodeLine) -> list[dict]:
-        """Process a G-code line and return motion segments.
+    # ------------------------------------------------------------------
+    # Where the machine is
+    # ------------------------------------------------------------------
 
-        Returns an empty list for non-motion commands (modal changes,
-        M-codes, comments, etc.).
+    def begin_run(self, machine_steps, spindle=0, coolant=0):
+        """Before a program: where the machine stands (the controller's
+        position, steps) and what is switched on."""
+        self._modes_reset()
+        self.spindle_dir = int(spindle)
+        self.coolant_state = int(coolant)
+        self.resync(machine_steps)
+
+    def resync(self, machine_steps):
+        """The machine stands at machine_steps: carry on from there.  (After a
+        pause in which it may have been jogged, or its zero set anew.)"""
+        self._machine = [int(s) * SUBSTEP for s in machine_steps]
+        self._old_steps = [int(s) for s in machine_steps]
+        for i in range(6):
+            spm = self.steps_per_mm[i]
+            mm = machine_steps[i] / spm if spm > 0 else 0.0
+            self.position[i] = mm - self.work_offset[i] - self._g92[i]
+
+    @property
+    def machine_position(self):
+        """Where the program is, in the controller's terms: 1/256 step."""
+        return list(self._machine)
+
+    def _to_machine(self, work):
+        out = []
+        for i in range(6):
+            spm = self.steps_per_mm[i]
+            if spm > 0:
+                out.append(int(round((work[i] + self.work_offset[i] + self._g92[i]) * spm * SUBSTEP)))
+            else:
+                out.append(self._machine[i])
+        return out
+
+    # ------------------------------------------------------------------
+    # Reading the program
+    # ------------------------------------------------------------------
+
+    def check(self, lines, limit=12):
+        """Go through a whole program without running it.  Returns what in it
+        cannot be done: [(index of the line, reason), ...] - empty if it can
+        all be run.  The planner is left as it was."""
+        saved = {k: (list(v) if isinstance(v, list) else v) for k, v in self.__dict__.items()}
+        problems = []
+        try:
+            for idx, line in enumerate(lines):
+                try:
+                    actions = self.interpret(line, dry=True)
+                except ProgramError as exc:
+                    problems.append((idx, str(exc)))
+                    if len(problems) >= limit:
+                        break
+                    continue
+                if actions and actions[-1][0] == 'end':
+                    break
+        finally:
+            self.__dict__.update(saved)
+        return problems
+
+    def interpret(self, gcode_line: GCodeLine, dry=False) -> list:
+        """What one line of the program asks for, in the order it is to be done:
+
+            ('io', spindle, rpm, coolant)       switch these, with the machine at rest
+            ('dwell', seconds)                  stand still for so long
+            ('move', target, feed, rapid, exact)
+                                                a straight move to target (six positions in
+                                                1/256 step, the controller's own), at feed mm/min
+                                                along X, Y and Z (degrees/min for a move of the
+                                                rotary axes alone; None for a rapid), coming to
+                                                rest at its end if exact
+            ('pause', text)                     wait for the operator, at rest
+            ('end',)                            the program ends here
+
+        Understood: G0 G1 G2 G3 (arcs by I J K or R, in the plane of G17 G18 G19,
+        with G90.1/G91.1), G4 P, G9, G20 G21, G28, G53, G61 G64, G80, G90 G91,
+        G92 G92.1, G93 G94; M0 M2 M30, M3 M4 M5, M6, M7 M8 M9; F, S, T.  Taken
+        without effect: G40 G49 G54 G97 G98 G99, M1 M48 M49.  Anything else
+        raises ProgramError.  With dry, nothing is given for the moves (check()).
         """
-        if gcode_line.is_empty or gcode_line.is_comment:
+        text = gcode_line.cleaned
+        if not text:
             return []
+        if not _LINE_RE.match(text):
+            raise ProgramError("cannot be read here: %s" % text)
 
-        # Handle modal commands first (they may change state even on motion lines)
-        self.handle_modal_commands(gcode_line)
-
-        cmd = gcode_line.command.upper() if gcode_line.command else ''
-        params = gcode_line.params
-
-        # Normalize command
-        cmd_norm = cmd.replace('G00', 'G0').replace('G01', 'G1')
-        cmd_norm = cmd_norm.replace('G02', 'G2').replace('G03', 'G3')
-
-        # Determine effective motion command
-        effective = cmd_norm
-        if not effective and gcode_line.is_motion:
-            effective = self.motion_mode
-
-        # Update modal motion mode
-        if effective in ('G0', 'G1', 'G2', 'G3'):
-            self.motion_mode = effective
-
-        # Dispatch to the appropriate move planner
-        if effective == 'G0':
-            target = self._compute_target(params)
-            if target is None:
-                return []
-            return self.plan_linear_move(target, self.rapid_rate, is_rapid=True)
-
-        elif effective == 'G1':
-            target = self._compute_target(params)
-            if target is None:
-                return []
-            feed = params.get('F', self.feed_rate)
-            if feed <= 0:
-                feed = self.feed_rate
-            return self.plan_linear_move(target, feed, is_rapid=False)
-
-        elif effective in ('G2', 'G3'):
-            clockwise = (effective == 'G2')
-            target = self._compute_target(params)
-            if target is None:
-                return []
-            feed = params.get('F', self.feed_rate)
-            if feed <= 0:
-                feed = self.feed_rate
-
-            # Determine arc center: I/J/K offsets or R radius
-            if 'R' in params:
-                center_offset = self._compute_arc_center_from_radius(
-                    target, params['R'], clockwise)
+        gs, ms, w = [], [], {}
+        stray = None
+        for letter, value in _WORD_RE.findall(text):
+            if letter == 'N':
+                continue
+            v = float(value)
+            if letter == 'G':
+                gs.append(_code('G', v))
+            elif letter == 'M':
+                ms.append(_code('M', v))
+            elif letter not in _WORDS:
+                # (said after the codes of the line: G43 H1 is refused for its G43)
+                stray = stray or letter + value
+            elif letter in w:
+                raise ProgramError("%s is given twice" % letter)
             else:
-                center_offset = [
-                    params.get('I', 0.0),
-                    params.get('J', 0.0),
-                    params.get('K', 0.0),
-                ]
-            return self.plan_arc_move(target, center_offset, clockwise, feed)
+                w[letter] = v
 
-        elif effective == 'G28':
-            # Home move: rapid to zero (through optional intermediate)
-            if any(a in params for a in 'XYZABC'):
-                intermediate = self._compute_target(params)
-                segments = self.plan_linear_move(intermediate, self.rapid_rate, is_rapid=True)
+        motion = None           # G0 G1 G2 G3 G80 on this line
+        once = None             # G4 G28 G92 G92.1 on this line
+        g53 = False
+        exact_once = False
+        for code in gs:
+            if code in ('G0', 'G1', 'G2', 'G3', 'G80'):
+                if motion is not None and motion != code:
+                    raise ProgramError("%s and %s on one line" % (motion, code))
+                motion = code
+            elif code in ('G4', 'G28', 'G92', 'G92.1', 'G92.2'):
+                if once is not None and once != code:
+                    raise ProgramError("%s and %s on one line" % (once, code))
+                once = code
+            elif code == 'G53':
+                g53 = True
+            elif code == 'G9':
+                exact_once = True
+            elif code in _PLANES:
+                self.plane = code
+            elif code == 'G20':
+                self.metric = False
+            elif code == 'G21':
+                self.metric = True
+            elif code == 'G90':
+                self.absolute_mode = True
+            elif code == 'G91':
+                self.absolute_mode = False
+            elif code == 'G90.1':
+                self.arc_absolute = True
+            elif code == 'G91.1':
+                self.arc_absolute = False
+            elif code == 'G93':
+                self.inverse_time = True
+            elif code == 'G94':
+                self.inverse_time = False
+            elif code in ('G61', 'G61.1'):
+                self.exact_stop = True
+            elif code == 'G64':
+                self.exact_stop = False
+            elif code in ('G40', 'G49', 'G54', 'G97', 'G98', 'G99'):
+                pass
+            elif code in _NOT_DONE:
+                raise ProgramError("%s (%s) is not done by the WiFi Packet connection" % (code, _NOT_DONE[code]))
             else:
-                segments = []
-            home = [0.0] * 6
-            segments.extend(self.plan_linear_move(home, self.rapid_rate, is_rapid=True))
-            return segments
+                raise ProgramError("%s is not a code TiggyUGS knows" % code)
 
-        elif effective == 'G92':
-            # Set position: update current position to given values
-            axis_map = {'X': 0, 'Y': 1, 'Z': 2, 'A': 3, 'B': 4, 'C': 5}
-            for letter, idx in axis_map.items():
-                if letter in params:
-                    val = params[letter]
-                    if not self.metric:
-                        val *= INCH_TO_MM
-                    self.position[idx] = val
-            return []
-
-        return []
-
-    def plan_linear_move(self, target: list[float], feed_rate: float,
-                         is_rapid: bool) -> list[dict]:
-        """Plan a G0/G1 linear move from current position to target.
-
-        For long moves, splits into sub-segments of max ~50ms each
-        for smooth motion. Returns list of segment dicts.
-        """
-        # Calculate deltas in mm
-        delta_mm = [target[i] - self.position[i] for i in range(6)]
-        total_dist = math.sqrt(sum(d * d for d in delta_mm[:3]))  # XYZ distance
-
-        if total_dist < 1e-6:
-            # Check rotary axes
-            rotary_dist = math.sqrt(sum(d * d for d in delta_mm[3:6]))
-            if rotary_dist < 1e-6:
-                # No actual motion
-                return []
-            total_dist = rotary_dist
-
-        # Convert feed rate from mm/min to mm/sec
-        feed_mmps = feed_rate / 60.0
-        if feed_mmps <= 0:
-            feed_mmps = self.rapid_rate / 60.0
-
-        # Determine number of sub-segments based on duration
-        move_time_sec = total_dist / feed_mmps
-        max_segment_sec = MAX_SEGMENT_DURATION_US / 1_000_000.0
-        num_segments = max(1, math.ceil(move_time_sec / max_segment_sec))
-
-        segments = []
-        for seg_idx in range(num_segments):
-            # Fractional deltas for this sub-segment
-            frac = 1.0 / num_segments
-            sub_delta = [d * frac for d in delta_mm]
-
-            is_last = (seg_idx == num_segments - 1)
-            segment = self._compute_segment(
-                sub_delta, feed_rate, is_rapid, is_last)
-            if segment is not None:
-                segments.append(segment)
-
-        # Update position
-        self.position = list(target)
-
-        return segments
-
-    def plan_arc_move(self, target: list[float], center_offset: list[float],
-                      clockwise: bool, feed_rate: float) -> list[dict]:
-        """Plan a G2/G3 arc move by linearizing into small line segments.
-
-        The arc is in the XY plane. Z moves linearly from start to end
-        (helical interpolation).
-        """
-        cx = self.position[0] + center_offset[0]
-        cy = self.position[1] + center_offset[1]
-
-        # Start and end vectors relative to center
-        sx = self.position[0] - cx
-        sy = self.position[1] - cy
-        ex = target[0] - cx
-        ey = target[1] - cy
-
-        radius = math.sqrt(sx * sx + sy * sy)
-        if radius < 1e-6:
-            # Degenerate arc, treat as linear
-            return self.plan_linear_move(target, feed_rate, is_rapid=False)
-
-        # Start and end angles
-        start_angle = math.atan2(sy, sx)
-        end_angle = math.atan2(ey, ex)
-
-        # Calculate angular sweep
-        if clockwise:
-            # CW: angle decreases
-            sweep = start_angle - end_angle
-            if sweep <= 0:
-                sweep += 2.0 * math.pi
-            sweep = -sweep  # negative for CW
-        else:
-            # CCW: angle increases
-            sweep = end_angle - start_angle
-            if sweep <= 0:
-                sweep += 2.0 * math.pi
-
-        # Full circle detection: if target is same as start and I/J are given
-        if (abs(target[0] - self.position[0]) < 1e-4 and
-                abs(target[1] - self.position[1]) < 1e-4):
-            if clockwise:
-                sweep = -2.0 * math.pi
+        spindle = None
+        coolant = []
+        stop = None
+        tool_change = False
+        for code in ms:
+            if code in ('M3', 'M4', 'M5'):
+                if spindle is not None and spindle != code:
+                    raise ProgramError("%s and %s on one line" % (spindle, code))
+                spindle = code
+            elif code in ('M7', 'M8', 'M9'):
+                coolant.append(code)
+            elif code in ('M0', 'M2', 'M30'):
+                stop = code
+            elif code == 'M6':
+                tool_change = True
+            elif code in ('M1', 'M48', 'M49'):
+                pass
             else:
-                sweep = 2.0 * math.pi
+                raise ProgramError("%s is not a code TiggyUGS knows" % code)
+        if stray is not None:
+            raise ProgramError("the word %s is not understood here" % stray)
 
-        arc_length = abs(sweep) * radius
+        out = []
+        unit = 1.0 if self.metric else INCH_TO_MM
+        axis_words = any(a in w for a in AXES)
 
-        # Determine number of linear segments from arc tolerance
-        if radius > ARC_TOLERANCE_MM:
-            # Segments needed for the given tolerance
-            theta_per_seg = 2.0 * math.acos(
-                _clamp(1.0 - ARC_TOLERANCE_MM / radius, -1.0, 1.0))
-            if theta_per_seg < 1e-6:
-                theta_per_seg = 0.01
-            num_segs = max(1, int(math.ceil(abs(sweep) / theta_per_seg)))
-        else:
-            num_segs = max(1, int(math.ceil(arc_length / ARC_MIN_SEGMENT_MM)))
+        # Feed, speed, tool
+        if 'F' in w and not self.inverse_time:
+            self.feed_rate = w['F']
+            self._feed_inch = not self.metric
+        speed_changed = False
+        if 'S' in w:
+            if not 0 <= w['S'] <= 65535:
+                raise ProgramError("a spindle speed of %g (0 to 65535 can be sent)" % w['S'])
+            speed_changed = w['S'] != self.spindle_speed
+            self.spindle_speed = w['S']
+        if 'T' in w:
+            self.tool = int(w['T'])
+        if tool_change:
+            if axis_words:
+                raise ProgramError("M6 with a move on the same line: give the tool change a line of its own")
+            out.append(('pause', "Tool change (M6): tool %d" % self.tool))
 
-        num_segs = min(num_segs, ARC_MAX_SEGMENTS)
+        # Spindle and coolant
+        switch = False
+        if spindle is not None:
+            self.spindle_dir = {'M3': 1, 'M4': 2, 'M5': 0}[spindle]
+            switch = True
+        elif speed_changed and self.spindle_dir:
+            switch = True
+        for code in coolant:
+            if code == 'M7':
+                self.coolant_state |= 2
+            elif code == 'M8':
+                self.coolant_state |= 1
+            else:
+                self.coolant_state = 0
+            switch = True
+        if switch:
+            out.append(('io', self.spindle_dir, int(round(self.spindle_speed)), self.coolant_state))
 
-        # Z interpolation (helical)
-        z_start = self.position[2]
-        z_end = target[2]
-        z_delta = z_end - z_start
+        if motion is not None:
+            self.motion_mode = motion
 
-        # A/B/C interpolation
-        abc_start = self.position[3:6]
-        abc_end = target[3:6]
-        abc_delta = [abc_end[i] - abc_start[i] for i in range(3)]
-
-        # Generate linear segments along the arc
-        all_segments = []
-        prev = list(self.position)
-
-        for i in range(1, num_segs + 1):
-            frac = i / num_segs
-            angle = start_angle + sweep * frac
-            seg_target = [0.0] * 6
-            seg_target[0] = cx + radius * math.cos(angle)
-            seg_target[1] = cy + radius * math.sin(angle)
-            seg_target[2] = z_start + z_delta * frac
-            for j in range(3):
-                seg_target[3 + j] = abc_start[j] + abc_delta[j] * frac
-
-            # Compute delta from prev to this point
-            sub_delta = [seg_target[k] - prev[k] for k in range(6)]
-            is_last = (i == num_segs)
-            segment = self._compute_segment(sub_delta, feed_rate,
-                                            is_rapid=False, is_last=is_last)
-            if segment is not None:
-                all_segments.append(segment)
-
-            prev = list(seg_target)
-
-        # Snap final position to the commanded target
-        self.position = list(target)
-
-        return all_segments
-
-    def _compute_segment(self, delta_mm: list[float], feed_rate_mmpm: float,
-                         is_rapid: bool, is_last: bool) -> Optional[dict]:
-        """Compute a single motion segment from mm deltas and feed rate.
-
-        Returns a dict matching the WiFi CNC segment protocol, or None
-        if the segment has zero motion.
-        """
-        # Convert mm to steps
-        steps = [0] * 6
-        for i in range(6):
-            steps[i] = round(delta_mm[i] * self.steps_per_mm[i])
-
-        # Check for zero-length segment
-        if all(s == 0 for s in steps):
-            return None
-
-        # Total distance in mm (XYZ only for speed calculation)
-        dist_mm = math.sqrt(sum(d * d for d in delta_mm[:3]))
-        if dist_mm < 1e-9:
-            dist_mm = math.sqrt(sum(d * d for d in delta_mm))
-            if dist_mm < 1e-9:
-                return None
-
-        # Feed rate in mm/sec (with override applied for non-rapid moves)
-        if is_rapid:
-            feed_mmps = self._compute_rapid_speed(steps)
-        else:
-            effective_rate = feed_rate_mmpm * self.feed_override_pct / 100.0
-            feed_mmps = effective_rate / 60.0
-            if feed_mmps <= 0:
-                feed_mmps = self.rapid_rate / 60.0
-
-        # Clamp to max rate of dominant axis
-        feed_mmps = self._clamp_to_max_rate(feed_mmps, delta_mm, dist_mm)
-
-        # Duration in microseconds
-        if feed_mmps > 0:
-            duration_sec = dist_mm / feed_mmps
-        else:
-            duration_sec = 0.001
-
-        duration_us = max(MIN_SEGMENT_DURATION_US,
-                          round(duration_sec * 1_000_000))
-
-        # Speed in steps/sec for the dominant axis
-        max_steps = max(abs(s) for s in steps)
-        if duration_us > 0:
-            speed_stps = max_steps / (duration_us / 1_000_000.0)
-        else:
-            speed_stps = 0
-
-        # Simplified velocity profile: entry and exit speeds
-        # For a standalone segment planner (no look-ahead), we use 0 for
-        # start/end and the dominant axis acceleration.
-        dominant_axis = 0
-        for i in range(6):
-            if abs(steps[i]) > abs(steps[dominant_axis]):
-                dominant_axis = i
-
-        accel = self.acceleration[dominant_axis]
-
-        # entry_speed_sqr and exit_speed_sqr (speed^2 * 1000, uint32)
-        # For simplicity: entry=0, exit=0 (trapezoid from zero to zero)
-        # A proper look-ahead planner would fill these in.
-        # Clamp to uint32 max (4294967295) to prevent struct.pack overflow.
-        UINT32_MAX = 0xFFFFFFFF
-        entry_speed_sqr = 0
-        raw_exit = int(speed_stps * speed_stps * 1000 * 0.5) if not is_last else 0
-        exit_speed_sqr = max(0, min(raw_exit, UINT32_MAX))
-
-        # Flags
-        flags = 0
-        if is_rapid:
-            flags |= FLAG_RAPID
-        if is_last:
-            flags |= FLAG_LAST
-
-        self.segment_id = (self.segment_id + 1) & 0xFFFF
-
-        return {
-            'steps': list(steps),
-            'duration_us': max(0, min(int(duration_us), UINT32_MAX)),
-            'entry_speed_sqr': max(0, min(int(entry_speed_sqr), UINT32_MAX)),
-            'exit_speed_sqr': max(0, min(int(exit_speed_sqr), UINT32_MAX)),
-            'acceleration': max(0, min(int(accel * 100), UINT32_MAX)),
-            'segment_id': self.segment_id,
-            'flags': flags,
-        }
-
-    def _compute_rapid_speed(self, steps: list[int]) -> float:
-        """Compute rapid traverse speed in mm/sec based on axis max rates."""
-        # Find the axis that will take the longest
-        max_time = 0.0
-        for i in range(6):
-            if steps[i] != 0 and self.steps_per_mm[i] > 0:
-                dist_mm = abs(steps[i]) / self.steps_per_mm[i]
-                rate_mmps = self.max_rate[i] / self.steps_per_mm[i]
-                if rate_mmps > 0:
-                    axis_time = dist_mm / rate_mmps
-                    max_time = max(max_time, axis_time)
-
-        if max_time <= 0:
-            return self.rapid_rate / 60.0
-
-        # Total XYZ distance
-        total_dist = 0.0
-        for i in range(3):
-            if self.steps_per_mm[i] > 0:
-                d = abs(steps[i]) / self.steps_per_mm[i]
-                total_dist += d * d
-        total_dist = math.sqrt(total_dist)
-        if total_dist < 1e-9:
+        if once == 'G4':
+            if axis_words:
+                raise ProgramError("G4 with an axis word: the time goes in a P word, in seconds")
+            if 'P' not in w or w['P'] < 0:
+                raise ProgramError("G4 needs the time in a P word, in seconds")
+            out.append(('dwell', w['P']))
+        elif once == 'G92':
+            if motion is not None:
+                raise ProgramError("G92 and %s on one line" % motion)
+            if not axis_words:
+                raise ProgramError("G92 with no axis")
+            for i, a in enumerate(AXES):
+                if a in w:
+                    v = w[a] * (unit if i < 3 else 1.0)
+                    self._g92[i] += self.position[i] - v
+                    self.position[i] = v
+        elif once in ('G92.1', 'G92.2'):
             for i in range(6):
-                if self.steps_per_mm[i] > 0:
-                    d = abs(steps[i]) / self.steps_per_mm[i]
-                    total_dist += d * d
-            total_dist = math.sqrt(total_dist)
-
-        if total_dist < 1e-9:
-            return self.rapid_rate / 60.0
-
-        return total_dist / max_time
-
-    def _clamp_to_max_rate(self, feed_mmps: float, delta_mm: list[float],
-                           total_dist: float) -> float:
-        """Ensure the feed rate doesn't exceed any axis's max rate."""
-        if total_dist < 1e-9:
-            return feed_mmps
-
-        for i in range(6):
-            if abs(delta_mm[i]) < 1e-9:
-                continue
-            if self.steps_per_mm[i] <= 0:
-                continue
-
-            # Axis speed at given feed rate
-            axis_frac = abs(delta_mm[i]) / total_dist
-            axis_speed_mmps = feed_mmps * axis_frac
-            axis_speed_stps = axis_speed_mmps * self.steps_per_mm[i]
-
-            if axis_speed_stps > self.max_rate[i]:
-                # Scale down feed rate
-                scale = self.max_rate[i] / axis_speed_stps
-                feed_mmps *= scale
-
-        return feed_mmps
-
-    def _compute_target(self, params: dict) -> Optional[list[float]]:
-        """Compute target position from G-code parameters.
-
-        Handles absolute (G90) and incremental (G91) modes, and
-        inch-to-mm conversion if in G20 mode.
-        """
-        axis_map = {'X': 0, 'Y': 1, 'Z': 2, 'A': 3, 'B': 4, 'C': 5}
-        has_motion = False
-
-        target = list(self.position)
-        for letter, idx in axis_map.items():
-            if letter in params:
-                val = params[letter]
-                if not self.metric:
-                    val *= INCH_TO_MM
-                if self.absolute_mode:
-                    target[idx] = val
+                self.position[i] += self._g92[i]
+                self._g92[i] = 0.0
+        elif once == 'G28':
+            # To the machine's zero, by way of the point named: the axes named, or all of them
+            if motion is not None:
+                raise ProgramError("G28 and %s on one line" % motion)
+            if axis_words:
+                self._move(out, self._target(w, False, unit), None, True, False, dry)
+            home = list(self.position)
+            for i, a in enumerate(AXES):
+                if a in w or not axis_words:
+                    home[i] = -(self.work_offset[i] + self._g92[i])
+            self._move(out, home, None, True, True, dry)
+        else:
+            mode = self.motion_mode
+            arc = mode in ('G2', 'G3')
+            if axis_words or (arc and any(c in w for c in "IJKR")):
+                if mode == 'G80':
+                    raise ProgramError("axis words, and no kind of move in force (after G80)")
+                exact = self.exact_stop or exact_once
+                target = self._target(w, g53, unit)
+                if mode == 'G0':
+                    self._move(out, target, None, True, exact, dry)
+                elif mode == 'G1':
+                    self._move(out, target, self._feed_for(self.position, target, w), False, exact, dry)
                 else:
-                    target[idx] = self.position[idx] + val
-                has_motion = True
+                    if g53:
+                        raise ProgramError("G53 goes with G0 and G1 only")
+                    self._arc(out, target, w, mode == 'G2', exact, unit, dry)
 
-        if not has_motion:
-            return None
+        # Stops
+        if stop == 'M0':
+            out.append(('pause', "Program stop (M0)"))
+        elif stop is not None:
+            self.spindle_dir = 0
+            self.coolant_state = 0
+            out.append(('io', 0, int(round(self.spindle_speed)), 0))
+            out.append(('end',))
+        return out
 
+    def _target(self, w, g53, unit):
+        """Where the axis words of a line lead, in the program's coordinates."""
+        target = list(self.position)
+        for i, a in enumerate(AXES):
+            if a in w:
+                v = w[a] * (unit if i < 3 else 1.0)         # (the rotary axes are in degrees)
+                if g53:
+                    target[i] = v - self.work_offset[i] - self._g92[i]
+                elif self.absolute_mode:
+                    target[i] = v
+                else:
+                    target[i] += v
         return target
 
-    def _compute_arc_center_from_radius(self, target: list[float],
-                                        radius: float,
-                                        clockwise: bool) -> list[float]:
-        """Compute I/J center offsets from an R-format arc specification.
+    def _feed_for(self, start, end, w, length=None):
+        """Feed for a move, mm/min along X, Y and Z - or degrees/min, for a
+        move of the rotary axes alone.  length: of an arc, along it."""
+        if length is None:
+            length = math.sqrt(sum((end[i] - start[i]) ** 2 for i in range(3)))
+        rotary_only = length < 1e-9
+        if self.inverse_time:
+            if w.get('F', 0.0) <= 0:
+                raise ProgramError("in G93 every feed move needs an F word of its own")
+            if rotary_only:
+                length = math.sqrt(sum((end[i] - start[i]) ** 2 for i in range(3, 6)))
+            return length * w['F']
+        if self.feed_rate is None or self.feed_rate <= 0:
+            raise ProgramError("a feed move, and no feed rate (F) has been given")
+        return self.feed_rate * (INCH_TO_MM if self._feed_inch and not rotary_only else 1.0)
 
-        Given start position, target, and radius R, calculate the center
-        point offsets. A negative R selects the large arc.
+    def _move(self, out, work, feed, rapid, exact, dry):
+        """A straight move to work (the program's coordinates)."""
+        target = self._to_machine(work)
+        for i in range(6):
+            if target[i] != self._machine[i] or abs(work[i] - self.position[i]) > 1e-9:
+                if self.steps_per_mm[i] <= 0 or self.max_rate[i] <= 0 or self.acceleration[i] <= 0:
+                    raise ProgramError("axis %s is not set up in the controller (steps per mm, maximum "
+                                       "rate, acceleration)" % AXES[i])
+        self.position = list(work)
+        if target != self._machine:
+            self._machine = target
+            if not dry:
+                out.append(('move', target, feed, rapid, exact))
+
+    def _arc(self, out, target, w, clockwise, exact, unit, dry):
+        """G2/G3 to target: cut into chords that stay within the arc tolerance.
+        The arc lies in the plane in force; the third axis (and A, B, C) move
+        evenly along with it."""
+        a0, a1, al = _PLANES[self.plane]
+        start = self.position
+        x = target[a0] - start[a0]
+        y = target[a1] - start[a1]
+        if 'R' in w:
+            if _OFFSETS[a0] in w or _OFFSETS[a1] in w:
+                raise ProgramError("an arc with both a radius (R) and a centre")
+            r = w['R'] * unit
+            d = math.hypot(x, y)
+            if d < 1e-7:
+                raise ProgramError("an arc given by its radius (R) cannot end where it starts")
+            h_sq = 4.0 * r * r - d * d
+            if h_sq < 0.0:
+                if 0.5 * d - abs(r) > 0.005:
+                    raise ProgramError("the radius R%g is too small to reach the end of the arc" % w['R'])
+                h_sq = 0.0
+            # (the centre lies to the right of the way from start to end for a clockwise
+            # arc of up to half a turn, to the left for a counter-clockwise one)
+            h = -math.sqrt(h_sq) / d
+            if not clockwise:
+                h = -h
+            if r < 0:                                       # (a negative R: the long way round)
+                h = -h
+            off0 = 0.5 * (x - y * h)
+            off1 = 0.5 * (y + x * h)
+        else:
+            l0, l1 = _OFFSETS[a0], _OFFSETS[a1]
+            if l0 not in w and l1 not in w:
+                raise ProgramError("an arc with neither a centre (%s, %s) nor a radius (R)" % (l0, l1))
+            if self.arc_absolute:
+                if l0 not in w or l1 not in w:
+                    raise ProgramError("in G90.1 an arc needs both %s and %s" % (l0, l1))
+                off0 = w[l0] * unit - start[a0]
+                off1 = w[l1] * unit - start[a1]
+            else:
+                off0 = w.get(l0, 0.0) * unit
+                off1 = w.get(l1, 0.0) * unit
+        radius = math.hypot(off0, off1)
+        if radius < 1e-7:
+            raise ProgramError("an arc of no radius")
+        # From the centre: to the start (r0, r1) and to the end (t0, t1)
+        r0, r1 = -off0, -off1
+        t0, t1 = x - off0, y - off1
+        error = abs(math.hypot(t0, t1) - radius)
+        if error > 0.005 and (error > 0.5 or error > 0.001 * radius):
+            raise ProgramError("the end of the arc is not on its circle (%.3f mm off)" % error)
+        angle = math.atan2(r0 * t1 - r1 * t0, r0 * t0 + r1 * t1)
+        if clockwise:
+            if angle >= -5e-7:
+                angle -= 2.0 * math.pi
+        elif angle <= 5e-7:
+            angle += 2.0 * math.pi
+
+        feed = self._feed_for(start, target, w, length=math.hypot(radius * angle, target[al] - start[al]))
+        if dry:
+            self._move(out, target, feed, False, exact, True)
+            return
+        tolerance = self.arc_tolerance
+        theta = 2.0 * math.acos(max(1.0 - tolerance / radius, 0.0))
+        chords = max(1, min(int(math.ceil(abs(angle) / theta)), ARC_MAX_SEGMENTS))
+        c0 = start[a0] + off0
+        c1 = start[a1] + off1
+        first = math.atan2(r1, r0)
+        begin = list(start)
+        others = [i for i in range(6) if i != a0 and i != a1]
+        for k in range(1, chords):
+            f = k / chords
+            a = first + angle * f
+            point = [0.0] * 6
+            point[a0] = c0 + radius * math.cos(a)
+            point[a1] = c1 + radius * math.sin(a)
+            for i in others:
+                point[i] = begin[i] + (target[i] - begin[i]) * f
+            self._move(out, point, feed, False, False, False)
+        self._move(out, target, feed, False, exact, False)
+
+    # ------------------------------------------------------------------
+    # A controller older than protocol 1.2
+    # ------------------------------------------------------------------
+
+    def old_segment(self, target, feed, rapid):
+        """A move (as interpret() gives it) as one motion segment of the older
+        kind: so many steps in so long, which the controller itself takes from
+        rest up to speed and back to rest.  None for a move of less than a step.
+
+        Its steps are counted from the whole-step position the moves before it
+        add up to, so that a long program ends exactly where it says.
         """
-        dx = target[0] - self.position[0]
-        dy = target[1] - self.position[1]
-        d_sq = dx * dx + dy * dy
-        d = math.sqrt(d_sq)
+        steps = [((target[i] + SUBSTEP // 2) >> 8) - self._old_steps[i] for i in range(6)]
+        if not any(steps):
+            return None
+        for i in range(6):
+            self._old_steps[i] += steps[i]
 
-        if d < 1e-9:
-            return [0.0, 0.0, 0.0]
+        d = [steps[i] / self.steps_per_mm[i] if steps[i] else 0.0 for i in range(6)]
+        dist = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+        if dist < 1e-9:
+            dist = math.sqrt(d[3] * d[3] + d[4] * d[4] + d[5] * d[5])
+        # (no axis faster than its maximum rate)
+        seconds = max(abs(steps[i]) / self.max_rate[i] for i in range(6) if steps[i])
+        if not rapid and feed is not None:
+            mm_per_s = max(feed * self.feed_override_pct / 100.0, 0.001) / 60.0
+            seconds = max(seconds, dist / mm_per_s)
+        duration_us = max(MIN_SEGMENT_DURATION_US, int(round(seconds * 1_000_000)))
 
-        r = abs(radius)
-        if r < d / 2.0:
-            # Radius too small, clamp to minimum
-            r = d / 2.0
+        # The controller speeds the axis with the most steps up at the figure it
+        # is sent, and the others in proportion: so the most that asks no axis
+        # for more than its own acceleration.
+        most = max(abs(s) for s in steps)
+        accel = min(self.acceleration[i] * most / abs(steps[i]) for i in range(6) if steps[i])
 
-        # Height of the triangle from chord midpoint to center
-        h_sq = r * r - d_sq / 4.0
-        if h_sq < 0:
-            h_sq = 0.0
-        h = math.sqrt(h_sq)
-
-        # Midpoint of chord
-        mx = dx / 2.0
-        my = dy / 2.0
-
-        # Perpendicular direction (normalized)
-        px = -dy / d
-        py = dx / d
-
-        # Choose center side based on CW/CCW and sign of R
-        # CW with positive R -> center on right side of chord direction
-        # Negative R -> large arc (center on opposite side)
-        if (clockwise and radius > 0) or (not clockwise and radius < 0):
-            h = -h
-
-        i_offset = mx + h * px
-        j_offset = my + h * py
-
-        return [i_offset, j_offset, 0.0]
-
-    def handle_modal_commands(self, gcode_line: GCodeLine):
-        """Handle state-changing G/M codes: G90/G91, G20/G21, F, S, etc."""
-        cmd = gcode_line.command.upper() if gcode_line.command else ''
-        params = gcode_line.params
-
-        # Feed rate update (can appear on any line)
-        if 'F' in params:
-            val = params['F']
-            if not self.metric:
-                val *= INCH_TO_MM
-            if val > 0:
-                self.feed_rate = val
-
-        # Spindle speed (can appear on any line)
-        if 'S' in params and params['S'] >= 0:
-            self.spindle_speed = params['S']
-
-        # G-code modal state changes
-        if cmd == 'G90':
-            self.absolute_mode = True
-        elif cmd == 'G91' and cmd != 'G91.1':
-            # G91 = incremental positioning, G91.1 = incremental arc mode (different!)
-            self.absolute_mode = False
-        elif cmd == 'G20':
-            self.metric = False
-        elif cmd == 'G21':
-            self.metric = True
-        elif cmd in ('G54', 'G55', 'G56', 'G57', 'G58', 'G59'):
-            # Work coordinate system selection - just acknowledge
-            logger.debug("Work coordinate system: %s", cmd)
-        elif cmd == 'G92':
-            # Handled in process_line
-            pass
-
-        # M-code handling - track state AND flag for IO update
-        self._io_changed = False
-        if cmd in ('M3', 'M03'):
-            self.spindle_on = True
-            self.spindle_dir = 1  # CW
-            self._io_changed = True
-        elif cmd in ('M4', 'M04'):
-            self.spindle_on = True
-            self.spindle_dir = 2  # CCW
-            self._io_changed = True
-        elif cmd in ('M5', 'M05'):
-            self.spindle_on = False
-            self.spindle_dir = 0
-            self._io_changed = True
-        elif cmd in ('M7', 'M07'):
-            self.coolant_state = 1  # flood
-            self._io_changed = True
-        elif cmd in ('M8', 'M08'):
-            self.coolant_state = 2  # mist
-            self._io_changed = True
-        elif cmd in ('M9', 'M09'):
-            self.coolant_state = 0  # off
-            self._io_changed = True
-
-        # Also handle multiple G-codes on the same line by checking cleaned text.
-        # Use negative lookahead to avoid G91.1 (arc incremental) matching G91.
-        import re
-        cleaned = gcode_line.cleaned.upper() if gcode_line.cleaned else ''
-        if re.search(r'G90(?![.\d])', cleaned) and cmd != 'G90':
-            self.absolute_mode = True
-        if re.search(r'G91(?![.\d])', cleaned) and cmd != 'G91':
-            self.absolute_mode = False
-        if re.search(r'G20(?![.\d])', cleaned) and cmd != 'G20':
-            self.metric = False
-        if 'G21' in cleaned and cmd != 'G21':
-            self.metric = True
+        self.segment_id = (self.segment_id + 1) & 0xFFFF
+        return {
+            'steps': steps,
+            'duration_us': min(duration_us, UINT32_MAX),
+            'entry_speed_sqr': 0,
+            'exit_speed_sqr': 0,
+            'acceleration': max(1, min(int(accel * 100), UINT32_MAX)),
+            'segment_id': self.segment_id,
+            'flags': FLAG_LAST | (FLAG_RAPID if rapid else 0),
+        }

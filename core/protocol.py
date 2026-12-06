@@ -47,12 +47,15 @@ class PacketType(IntEnum):
     RESET           = 0x07
     HOME_COMMAND    = 0x08
     IO_CONTROL      = 0x09
+    STREAM_FLUSH    = 0x0A      # protocol 1.2
+    DISCOVER        = 0x0B      # protocol 1.2
 
     STATUS_REPORT   = 0x20
     ALARM           = 0x21
     HOME_COMPLETE   = 0x22
     PROBE_RESULT    = 0x23
     ACK             = 0x24
+    DISCOVER_RESP   = 0x25      # protocol 1.2
 
     HANDSHAKE_REQ   = 0x40
     HANDSHAKE_RESP  = 0x41
@@ -103,6 +106,8 @@ class AlarmCode(IntEnum):
     BUFFER_UNDERRUN  = 11
     ESTOP_ACTIVE     = 20
     WATCHDOG         = 30
+    HOST_LOST        = 31
+    HOME_FAIL        = 40
 
 ALARMS = {
     0:  "None",
@@ -112,6 +117,8 @@ ALARMS = {
     11: "Buffer underrun",
     20: "E-Stop active",
     30: "Watchdog",
+    31: "Host lost",
+    40: "Homing failed",
 }
 
 
@@ -123,6 +130,23 @@ SEG_FLAG_RAPID      = 0x01
 SEG_FLAG_LAST       = 0x02
 SEG_FLAG_PROBE      = 0x04
 SEG_FLAG_EXACT_STOP = 0x08
+# Protocol 1.2: a timed segment is played as it stands - its steps spread evenly
+# over exactly duration_us - instead of being planned by the controller.
+SEG_FLAG_TIMED      = 0x10
+SEG_FLAG_SUBSTEP    = 0x20      # with TIMED: steps are in 1/256 step
+SUBSTEP_SCALE       = 256
+
+# Motion packet flags (protocol 1.2)
+MOTION_FLAG_SEQUENCED = 0x01    # segment ids count up; the controller takes them strictly in order
+
+# Stream flush modes (protocol 1.2)
+FLUSH_DECELERATE = 0            # slow to a stop, then drop what is queued
+FLUSH_IMMEDIATE  = 1            # stop at once, then drop what is queued
+
+# Stream flags in the status report (protocol 1.2)
+STREAM_PROBE_TRIPPED = 0x01
+STREAM_UNDERRUN      = 0x02     # the queue ran low while the stream was moving
+STREAM_FLUSHING      = 0x04     # slowing down before a flush
 
 
 # ===================================================================
@@ -145,6 +169,8 @@ CAP_MISC_INPUTS     = 0x04
 CAP_SPINDLE_PWM     = 0x08
 CAP_SPINDLE_ENCODER = 0x10
 CAP_IO_MODULE       = 0x20
+CAP_STREAM_V2       = 0x40      # protocol 1.2: timed segments, sequenced streams, stream flush
+CAP_SPINDLE_SYNC    = 0x80
 
 
 # ===================================================================
@@ -470,6 +496,14 @@ def parse_status_report(data: bytes) -> dict:
         'spindle_index_count': 0,
         'io_inputs': 0,
         'io_outputs': 0,
+        # protocol 1.2 (absent from an older controller's report: has_stream stays False)
+        'has_stream': False,
+        'next_segment_id': 0,
+        'stream_id': 0,
+        'stream_flags': 0,
+        'homed_mask': 0,
+        'jog_mask': 0,
+        'queued_ms': 0,
     }
 
     if available < 46:
@@ -535,6 +569,20 @@ def parse_status_report(data: bytes) -> dict:
         io_in, io_out = struct.unpack_from('<HH', data, off)
         result['io_inputs'] = io_in
         result['io_outputs'] = io_out
+        off += 4
+
+    # v1.2: the motion stream (8 bytes)
+    remaining = len(data) - off
+    if remaining >= 8:
+        next_id, stream_id, stream_flags, homed, jogging, queued_ms = struct.unpack_from(
+            '<HBBBBH', data, off)
+        result['has_stream'] = True
+        result['next_segment_id'] = next_id
+        result['stream_id'] = stream_id
+        result['stream_flags'] = stream_flags
+        result['homed_mask'] = homed
+        result['jog_mask'] = jogging
+        result['queued_ms'] = queued_ms
 
     return result
 
@@ -646,8 +694,21 @@ def parse_handshake_resp(data: bytes) -> dict:
     return result
 
 
-def build_motion_segment_packet(segments_list: list, seq: int = 0) -> bytes:
+def build_stream_flush_packet(stream_id: int, mode: int = FLUSH_DECELERATE,
+                              seq: int = 0) -> bytes:
+    """Build a stream flush (protocol 1.2): stop, drop what is queued, and take
+    stream_id as the stream from now on, its segment ids starting at 0."""
+    payload = struct.pack('<BBxx', stream_id & 0xFF, mode)
+    header = build_header(PacketType.STREAM_FLUSH, len(payload), seq)
+    return finalize_packet(header + payload)
+
+
+def build_motion_segment_packet(segments_list: list, seq: int = 0,
+                                packet_flags: int = 0, stream_id: int = 0) -> bytes:
     """Build a motion segment packet containing up to 8 segments.
+
+    packet_flags and stream_id are protocol 1.2 (MOTION_FLAG_SEQUENCED and the
+    stream the segments belong to); both are 0 for the older form.
 
     Each segment is a dict with keys:
         steps: list of 6 ints (signed step counts per axis)
@@ -659,7 +720,7 @@ def build_motion_segment_packet(segments_list: list, seq: int = 0) -> bytes:
         flags: int
     """
     count = min(len(segments_list), MAX_SEGMENTS_PER_PACKET)
-    parts = [struct.pack('<Bxxx', count)]
+    parts = [struct.pack('<BBBx', count, packet_flags & 0xFF, stream_id & 0xFF)]
 
     for i in range(count):
         seg = segments_list[i]

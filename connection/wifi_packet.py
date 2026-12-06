@@ -14,6 +14,7 @@ import time
 import logging
 
 from .base import ConnectionBase, ConnectionState
+from core import status_port
 from core.protocol import (
     WCNC_MAGIC, WCNC_VERSION, MAX_AXES,
     UDP_MOTION_PORT, UDP_STATUS_PORT, TCP_CONTROL_PORT,
@@ -27,6 +28,8 @@ from core.protocol import (
     build_motion_segment_packet, build_config_get, build_config_set,
     build_config_save, build_ping,
     tcp_frame, tcp_unframe,
+    CAP_STREAM_V2, MOTION_FLAG_SEQUENCED, FLUSH_DECELERATE, FLUSH_IMMEDIATE,
+    build_stream_flush_packet,
 )
 
 log = logging.getLogger(__name__)
@@ -60,6 +63,31 @@ class WiFiPacketConnection(ConnectionBase):
         self._last_buffer_total = 128
         self._first_status_received = False
 
+        # The machine's settings as the controller holds them: steps/s and
+        # steps/s^2 for each axis (steps_per_mm is in the base class).
+        # settings_read says whether all of them were really read.
+        self.max_rate = [0] * MAX_AXES
+        self.acceleration = [0] * MAX_AXES
+        self.settings_read = False
+
+        # The latest status report as it came, for the sender (wait_status())
+        self._status_cond = threading.Condition()
+        self._status_raw = None
+        self._status_count = 0
+        self._status_time = 0.0
+        self.status_interval = 0.05       # seconds between reports, as measured
+
+        # One question and its answer at a time on the control channel
+        self._tcp_call_lock = threading.Lock()
+
+        # The controller's IP address, as the control channel is connected to
+        # it: status reports are taken from there and from nowhere else
+        self._peer_ip = ''
+
+        # None: programs are sent as a timed stream when the controller can
+        # take one (protocol 1.2).  False: always the older way.
+        self.use_streams = None
+
     # ----- Sequence counter -----
 
     def _next_seq(self) -> int:
@@ -88,6 +116,7 @@ class WiFiPacketConnection(ConnectionBase):
             self._tcp_sock.settimeout(5.0)
             self._tcp_sock.connect((address, TCP_CONTROL_PORT))
             self._tcp_sock.settimeout(2.0)
+            self._peer_ip = self._tcp_sock.getpeername()[0]
 
             # 2. Handshake
             req = build_handshake_req()
@@ -115,6 +144,13 @@ class WiFiPacketConnection(ConnectionBase):
             try:
                 self._udp_status_sock.bind(('0.0.0.0', UDP_STATUS_PORT))
             except OSError as bind_err:
+                # One program at a time on this PC can listen to a controller
+                who = status_port.describe(UDP_STATUS_PORT)
+                if who:
+                    raise ConnectionError(
+                        f"UDP port {UDP_STATUS_PORT}, where the controller sends its status, "
+                        f"is in use by {who}. Close that program first: only one at a time "
+                        f"on this PC can be connected to a controller.")
                 raise ConnectionError(
                     f"Cannot bind UDP port {UDP_STATUS_PORT} - "
                     f"is another TiggyUGS instance running? ({bind_err})")
@@ -257,11 +293,28 @@ class WiFiPacketConnection(ConnectionBase):
                     log.warning("Status socket error")
                 break
 
+            # Only the controller this connection is to.  Another on the same
+            # network sends its reports to this port too once it has been
+            # spoken to (a search does that): taken in, its positions, its
+            # state and its buffer would be mixed with this one's.
+            if self._peer_ip and addr[0] != self._peer_ip:
+                continue
             if not validate_packet(data):
                 continue
             pkt_type = data[5]
             if pkt_type == PacketType.STATUS_REPORT:
                 status = parse_status_report(data)
+                status['position_steps'] = list(status['positions'])
+                now = time.monotonic()
+                with self._status_cond:
+                    if self._status_time and now - self._status_time < 1.0:
+                        self.status_interval += (
+                            now - self._status_time - self.status_interval) * 0.1
+                    self._status_time = now
+                    self._status_raw = dict(status)
+                    self._status_raw['time'] = now
+                    self._status_count += 1
+                    self._status_cond.notify_all()
                 # Convert step positions to mm
                 positions_mm = []
                 for i in range(MAX_AXES):
@@ -271,7 +324,6 @@ class WiFiPacketConnection(ConnectionBase):
                 self._last_buffer_available = status.get('buffer_available', 0)
                 self._last_buffer_total = status.get('buffer_total', 128)
                 self._first_status_received = True
-                self._status_count = getattr(self, '_status_count', 0) + 1
                 self.status_updated.emit(status)
             elif pkt_type == PacketType.ALARM:
                 status = parse_status_report(data)
@@ -296,7 +348,7 @@ class WiFiPacketConnection(ConnectionBase):
                 break
 
             # Primary check: are status reports still arriving?
-            current_count = getattr(self, '_status_count', 0)
+            current_count = self._status_count
             if current_count > last_status_count:
                 # Status reports flowing - connection is healthy
                 last_status_count = current_count
@@ -306,8 +358,7 @@ class WiFiPacketConnection(ConnectionBase):
                 try:
                     self._ping_id += 1
                     ping_pkt = build_ping(self._ping_id, self._next_seq())
-                    self._tcp_send(ping_pkt)
-                    resp = self._tcp_recv(timeout=2.0)
+                    resp = self._tcp_call(ping_pkt, timeout=2.0)
                     if resp is not None and validate_packet(resp):
                         if resp[5] == PacketType.PONG:
                             self._last_pong_time = time.monotonic()
@@ -327,19 +378,29 @@ class WiFiPacketConnection(ConnectionBase):
     # ----- Read device config -----
 
     def _read_steps_per_mm(self):
-        """Read steps/mm for all axes from device config."""
-        keys = [
-            ConfigKey.STEPS_PER_MM_X, ConfigKey.STEPS_PER_MM_Y,
-            ConfigKey.STEPS_PER_MM_Z, ConfigKey.STEPS_PER_MM_A,
-            ConfigKey.STEPS_PER_MM_B, ConfigKey.STEPS_PER_MM_C,
-        ]
-        for i, key in enumerate(keys):
+        """Read the machine's settings from the controller: steps/mm, maximum
+        rate and acceleration of each axis.  A program is planned with them."""
+        ok = True
+        for i in range(MAX_AXES):
             try:
-                val = self.read_config(key, ValueType.FLOAT)
+                val = self.read_config(ConfigKey.STEPS_PER_MM_X + i, ValueType.FLOAT)
                 if val is not None and val > 0:
                     self.steps_per_mm[i] = val
+                else:
+                    ok = False
+                rate = self.read_config(ConfigKey.MAX_RATE_X + i, ValueType.UINT32)
+                acc = self.read_config(ConfigKey.ACCEL_X + i, ValueType.UINT32)
+                if rate is None or acc is None:
+                    ok = False
+                else:
+                    self.max_rate[i] = int(rate)
+                    self.acceleration[i] = int(acc)
             except Exception:
-                pass
+                ok = False
+        self.settings_read = ok
+        if not ok:
+            log.warning("The machine's settings could not all be read from the controller")
+        return ok
 
     # ----- Public control methods -----
 
@@ -388,6 +449,15 @@ class WiFiPacketConnection(ConnectionBase):
 
     def set_io(self, spindle_state: int = 0, spindle_rpm: int = 0,
                coolant_state: int = 0, misc_outputs: int = 0):
+        # The relays follow the spindle and the coolant, as on the controller's
+        # other hosts: output 1 with the spindle, 2 with flood, 3 with mist.
+        # (The spindle and coolant states alone switch no relay.)
+        if spindle_state:
+            misc_outputs |= 0x01
+        if coolant_state & 0x01:
+            misc_outputs |= 0x02
+        if coolant_state & 0x02:
+            misc_outputs |= 0x04
         pkt = build_io_control_packet(
             misc_outputs, spindle_state, spindle_rpm, coolant_state,
             self._next_seq())
@@ -406,6 +476,43 @@ class WiFiPacketConnection(ConnectionBase):
         """Send a single motion segment (used by GCodeSender)."""
         self.send_motion_segments([segment])
 
+    # ----- Timed motion stream (protocol 1.2) -----
+
+    @property
+    def supports_streams(self) -> bool:
+        """The controller plays timed, sequenced segments (firmware 1.2 and
+        later): a program is then planned here, across its moves, and sent
+        as a stream it cannot lose a piece of."""
+        if self.use_streams is False:
+            return False
+        raw = self._status_raw
+        return bool(self._device_info.get('capabilities', 0) & CAP_STREAM_V2) \
+            and raw is not None and raw.get('has_stream', False)
+
+    def wait_status(self, seen: int = 0, timeout: float = 0.1):
+        """The latest status report as it came from the controller (positions
+        in steps under 'position_steps', time of arrival under 'time').
+        Waits up to timeout for one newer than report number 'seen'.
+        Returns (number of the report, report); report is None before the first."""
+        with self._status_cond:
+            if self._status_count <= seen and timeout > 0:
+                self._status_cond.wait(timeout)
+            return self._status_count, self._status_raw
+
+    def send_stream_segments(self, stream_id: int, segments: list):
+        """Send up to 8 segments of a sequenced stream in one packet."""
+        pkt = build_motion_segment_packet(
+            segments, self._next_seq(), MOTION_FLAG_SEQUENCED, stream_id)
+        self._send_udp(pkt)
+
+    def stream_flush(self, stream_id: int, decelerate: bool = True):
+        """Stop what is being played, drop what is queued, and make stream_id
+        the stream from now on.  Repeat it until the status report shows it."""
+        pkt = build_stream_flush_packet(
+            stream_id, FLUSH_DECELERATE if decelerate else FLUSH_IMMEDIATE,
+            self._next_seq())
+        self._send_udp(pkt)
+
     def get_buffer_fill(self) -> int:
         """Return buffer fill percentage (0-100) from latest status.
         Used by GCodeSender to throttle sending."""
@@ -417,11 +524,18 @@ class WiFiPacketConnection(ConnectionBase):
 
     # ----- Config read/write (TCP) -----
 
+    def _tcp_call(self, packet: bytes, timeout: float = 3.0):
+        """Send a request on the control channel and return its answer (None
+        on timeout).  One at a time: the keepalive thread asks too, and each
+        would otherwise be handed the other's answer."""
+        with self._tcp_call_lock:
+            self._tcp_send(packet)
+            return self._tcp_recv(timeout=timeout)
+
     def read_config(self, key: int, value_type: int):
         """Read a config value from the device. Returns the decoded value or None."""
         pkt = build_config_get(key, value_type)
-        self._tcp_send(pkt)
-        resp = self._tcp_recv(timeout=3.0)
+        resp = self._tcp_call(pkt, timeout=3.0)
         if resp is None or not validate_packet(resp):
             return None
         if resp[5] != PacketType.CONFIG_RESP:
@@ -432,8 +546,7 @@ class WiFiPacketConnection(ConnectionBase):
     def write_config(self, key: int, value_type: int, value):
         """Write a config value to the device. Returns True on ACK."""
         pkt = build_config_set(key, value_type, value)
-        self._tcp_send(pkt)
-        resp = self._tcp_recv(timeout=3.0)
+        resp = self._tcp_call(pkt, timeout=3.0)
         if resp is None or not validate_packet(resp):
             return False
         return resp[5] == PacketType.ACK
@@ -441,8 +554,7 @@ class WiFiPacketConnection(ConnectionBase):
     def save_config(self) -> bool:
         """Save config to NVS. Returns True on ACK."""
         pkt = build_config_save()
-        self._tcp_send(pkt)
-        resp = self._tcp_recv(timeout=5.0)
+        resp = self._tcp_call(pkt, timeout=5.0)
         if resp is None or not validate_packet(resp):
             return False
         return resp[5] == PacketType.ACK

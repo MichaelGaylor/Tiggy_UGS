@@ -12,6 +12,10 @@ from enum import Enum
 from PyQt6.QtCore import QObject, QThread, pyqtSignal, QMutex, QMutexLocker, QWaitCondition
 
 from core.gcode_parser import GCodeFile, GCodeLine
+from core.planner import ProgramError, ARC_TOLERANCE_MM, ARC_TOLERANCE_OLD_MM, SUBSTEP
+from core.protocol import MachineState, STATUS_MOTION_ACTIVE
+from core.stream import MotionStream, StreamError
+from core.trajectory import Trajectory, PlanError
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +44,12 @@ WIFI_BUFFER_LOW_WATER = 50
 class _SenderWorker(QObject):
     """Worker that runs in a background thread to send G-code lines.
 
-    Supports two sending modes:
+    Supports three ways of sending:
       - GRBL character-counting protocol (for serial connections)
-      - WiFi packet protocol (converts to motion segments via planner)
+      - WiFi packets as a planned stream: the speed is planned here, across
+        the moves of the program, and sent as timed segments (protocol 1.2)
+      - WiFi packets the older way, a move at a time, for a controller whose
+        firmware does not take the stream
     """
 
     progress_updated = pyqtSignal(int, int)
@@ -50,20 +57,25 @@ class _SenderWorker(QObject):
     completed = pyqtSignal()
     error_occurred = pyqtSignal(str)
     io_changed = pyqtSignal(int, int, int)  # spindle_state, spindle_rpm, coolant_state
+    message = pyqtSignal(str)               # something for the operator to read
+    program_paused = pyqtSignal(str)        # the program itself asked for a pause (M0, M6)
 
     def __init__(self, connection, gcode_file: GCodeFile, start_line: int,
-                 feed_override_func, planner=None):
+                 feed_override_func, planner=None, work_offset_func=None):
         super().__init__()
         self.connection = connection
         self.gcode_file = gcode_file
         self.start_line = start_line
         self._feed_override_func = feed_override_func
+        self._work_offset_func = work_offset_func
         self.planner = planner
 
         self._mutex = QMutex()
         self._pause_condition = QWaitCondition()
         self._paused = False
         self._stop_requested = False
+        self._reading = 0           # index of the line being read (for error messages)
+        self._t_sent = 0.0          # when motion was last sent the older way
 
     def request_pause(self):
         with QMutexLocker(self._mutex):
@@ -107,6 +119,12 @@ class _SenderWorker(QObject):
             self._pause_condition.wait(self._mutex)
         self._mutex.unlock()
 
+    def _pause_by_program(self, text: str):
+        """The program asks for a pause (M0, M6): as if Pause had been pressed."""
+        with QMutexLocker(self._mutex):
+            self._paused = True
+        self.program_paused.emit(text)
+
     def run(self):
         """Main sending loop. Called when the worker thread starts."""
         try:
@@ -121,10 +139,12 @@ class _SenderWorker(QObject):
         total = len(lines)
         use_wifi = self.planner is not None and hasattr(self.connection, 'send_segment')
 
-        if use_wifi:
-            self._send_loop_wifi(lines, total)
-        else:
+        if not use_wifi:
             self._send_loop_grbl(lines, total)
+        elif getattr(self.connection, 'supports_streams', False):
+            self._send_loop_stream(lines, total)
+        else:
+            self._send_loop_wifi(lines, total)
 
     # ------------------------------------------------------------------
     # GRBL character-counting protocol
@@ -249,79 +269,322 @@ class _SenderWorker(QObject):
         return ok_count
 
     # ------------------------------------------------------------------
-    # WiFi packet protocol
+    # WiFi packet protocol: what both ways of sending begin with
+    # ------------------------------------------------------------------
+
+    def _wifi_prepare(self) -> bool:
+        """Give the planner the machine as the controller has it set up."""
+        conn, planner = self.connection, self.planner
+        if getattr(conn, 'settings_read', True) is False:
+            self.error_occurred.emit(
+                "The program was not started: the machine's settings (steps per mm, maximum "
+                "rates, accelerations) could not be read from the controller. Disconnect and "
+                "connect again.")
+            return False
+        if hasattr(conn, 'max_rate') and hasattr(conn, 'acceleration'):
+            planner.configure(steps_per_mm=conn.steps_per_mm, max_rate=conn.max_rate,
+                              acceleration=conn.acceleration)
+        self._take_work_offset()
+        return True
+
+    def _take_work_offset(self):
+        """Where the operator has set the work zero (it may be set anew in a pause)."""
+        if self._work_offset_func is not None:
+            self.planner.work_offset = [float(v) for v in self._work_offset_func()][:6]
+
+    def _check_program(self, lines: list) -> bool:
+        """Nothing is run of a program that has something in it this connection cannot do."""
+        if len(lines) > 50000:
+            self.message.emit("Reading the program through before it is run (%d lines)..." % len(lines))
+        problems = self.planner.check(lines)
+        if not problems:
+            return True
+        text = "\n".join("  line %d: %s" % (lines[i].line_number or i + 1, why) for i, why in problems)
+        self.error_occurred.emit(
+            "The program was not started. The WiFi Packet connection cannot run it as it is written:\n"
+            + text)
+        return False
+
+    def _skip_to_start(self, lines: list, machine_steps):
+        """A program started part of the way down: what the lines above set (units,
+        feed, G90/G91...) is taken from them, without their moves being made."""
+        if self.start_line <= 0:
+            return
+        for line in lines[:self.start_line]:
+            try:
+                self.planner.interpret(line, dry=True)
+            except ProgramError:
+                pass
+        self.planner.resync(machine_steps)
+
+    # ------------------------------------------------------------------
+    # WiFi packet protocol: the planned stream (protocol 1.2)
+    # ------------------------------------------------------------------
+
+    def _send_loop_stream(self, lines: list, total: int):
+        """Run the program as a planned stream.
+
+        The planner reads the program; the trajectory planner turns its moves
+        into short timed slices whose speed runs on from one move into the
+        next; the stream sends them so that none is lost and keeps a third of
+        a second of them queued in the controller.  Spindle and coolant are
+        switched, and dwells and pauses kept, at the place in the path where
+        the program has them.
+        """
+        link = MotionStream(self.connection, self._is_stop_requested)
+        try:
+            self._run_stream(link, lines, total)
+        except StreamError as exc:
+            self._quiet_close(link, 0.5)
+            if not self._is_stop_requested():
+                self.error_occurred.emit("Program stopped: %s" % exc)
+        except (ProgramError, PlanError) as exc:
+            self._quiet_close(link, 3.0)
+            self.error_occurred.emit("Program stopped at line %d: %s" % (self._reading + 1, exc))
+
+    @staticmethod
+    def _quiet_close(link, timeout):
+        try:
+            link.close(timeout=timeout)
+        except Exception:
+            pass
+
+    def _run_stream(self, link, lines: list, total: int):
+        conn, planner = self.connection, self.planner
+        if not self._wifi_prepare():
+            return
+        position, st = link.open()
+        planner.arc_tolerance = ARC_TOLERANCE_MM
+        planner.begin_run(position, st['spindle_state'], st['coolant_state'])
+        if not self._check_program(lines):
+            return
+        self._skip_to_start(lines, position)
+        traj = Trajectory(planner.steps_per_mm, planner.max_rate, planner.acceleration,
+                          planner.machine_position)
+
+        idx = self.start_line
+        ended = False               # the program has been read to its end
+        pending = None              # to be done with the machine at rest: ('io', ...) or ('pause', text)
+        program_pause = False       # paused by the program itself, at rest
+        io_tries = 0
+        t_io = t_cmd = t_shown = 0.0
+        shown = None
+
+        while True:
+            if self._is_stop_requested():
+                link.close()
+                return
+
+            if program_pause:
+                # The machine stands and nothing is queued.  It may be jogged meanwhile
+                # and its zero set anew (a tool change): Run goes on from where it stands.
+                if self._is_paused():
+                    time.sleep(0.05)
+                    continue
+                position, st = link.open()
+                self._take_work_offset()
+                planner.resync(position)
+                traj.restart(planner.machine_position)
+                program_pause = False
+                pending = None
+                continue
+
+            st = link.service(0.02)
+            now = time.monotonic()
+            paused = self._is_paused()
+
+            # Pause and Run: feed hold and resume, said again until the controller shows it
+            if paused:
+                if st['state_id'] == MachineState.RUN and now - t_cmd >= 0.1:
+                    conn.feed_hold()
+                    t_cmd = now
+            elif link.holding and now - t_cmd >= 0.1:
+                conn.feed_resume()
+                t_cmd = now
+
+            # What the program wants done with the machine at rest
+            if pending is not None and not paused and link.drained():
+                if pending[0] == 'io':
+                    _kind, spindle, rpm, coolant = pending
+                    if io_tries and st['spindle_state'] == spindle and st['coolant_state'] == coolant:
+                        self.io_changed.emit(spindle, rpm, coolant)
+                        pending = None
+                    elif now - t_io >= 0.15:
+                        if io_tries >= 20:
+                            raise StreamError("the controller did not switch the spindle and coolant "
+                                              "as the program asked")
+                        conn.set_io(spindle_state=spindle, spindle_rpm=rpm, coolant_state=coolant)
+                        if not io_tries:
+                            # (twice: the speed asked for is not in the status report to be checked)
+                            conn.set_io(spindle_state=spindle, spindle_rpm=rpm, coolant_state=coolant)
+                        io_tries += 1
+                        t_io = now
+                else:
+                    program_pause = True
+                    self._pause_by_program(pending[1])
+                    continue
+
+            # More of the program, as the controller has room for it
+            if pending is None and not paused:
+                traj.set_feed_scale(self._feed_override_func() / 100.0)
+                limit = now + 0.010
+                while link.wants_more:
+                    item = traj.next()
+                    if item is None:
+                        if ended:
+                            break
+                        if idx >= total:
+                            traj.finish()
+                            ended = True
+                            continue
+                        self._reading = idx
+                        idx += 1
+                        for action in planner.interpret(lines[idx - 1]):
+                            kind = action[0]
+                            if kind == 'move':
+                                traj.add_move(action[1], action[2], action[3], idx - 1, action[4])
+                            elif kind == 'dwell':
+                                traj.add_dwell(action[1], idx - 1)
+                            elif kind == 'end':
+                                traj.finish()
+                                ended = True
+                            else:
+                                traj.add_mark(action)
+                        if time.monotonic() > limit:
+                            break
+                    elif item[0] == 'slice':
+                        link.push(item[1], item[2], item[3], item[4])
+                    else:
+                        pending = item[1]
+                        io_tries = 0
+                        break
+                st = link.service(0.0)
+
+            # The line the machine is on
+            tag = link.playing
+            if tag is not None and tag != shown and now - t_shown >= 0.25:
+                shown = tag
+                t_shown = now
+                self.progress_updated.emit(tag + 1, total)
+                if lines[tag].cleaned:
+                    self.line_sent.emit(tag + 1, lines[tag].cleaned)
+
+            if ended and pending is None and traj.idle and link.drained():
+                self.progress_updated.emit(total, total)
+                if link.underruns:
+                    self.message.emit(
+                        "The controller ran short of motion %d time%s in this program (a slow link, "
+                        "or a busy PC): the machine slowed down along the path and went on. Nothing "
+                        "was lost." % (link.underruns, "" if link.underruns == 1 else "s"))
+                want = [(p + SUBSTEP // 2) >> 8 for p in traj.position]
+                got = list(link.status['position_steps'])
+                if got != want:
+                    self.error_occurred.emit(
+                        "The program has been played, but the machine is not where the program "
+                        "ends (%s). Check the work and the zero before going on."
+                        % self._steps_out(want, got))
+                else:
+                    self.completed.emit()
+                return
+
+    @staticmethod
+    def _steps_out(want, got):
+        return ", ".join("%s is %d steps out" % ("XYZABC"[i], got[i] - want[i])
+                         for i in range(6) if got[i] != want[i])
+
+    # ------------------------------------------------------------------
+    # WiFi packet protocol: a controller older than protocol 1.2
     # ------------------------------------------------------------------
 
     def _send_loop_wifi(self, lines: list, total: int):
-        """Send using WiFi CNC packet protocol.
+        """Send a move at a time, each as one segment the controller takes
+        from rest to rest, paced by the room its status report shows.
 
-        Converts G-code lines into motion segments via the planner,
-        sends them in batches, and paces sending to keep the buffer
-        half-full (not flooding, not starving).
+        This is all a controller with firmware older than 1.2 can be sent: its
+        segments cannot say how one move runs on into the next.
         """
-        BATCH_SIZE = 8
+        try:
+            self._run_old(lines, total)
+        except (ProgramError, PlanError) as exc:
+            self.error_occurred.emit("Program stopped at line %d: %s" % (self._reading + 1, exc))
+
+    def _run_old(self, lines: list, total: int):
+        conn, planner = self.connection, self.planner
         # Target: keep ~60 segments in the buffer (out of ~127 total).
-        # This gives ~5s of buffered motion while leaving room for new data.
         BUFFER_TARGET = 60
+        if not self._wifi_prepare():
+            return
+        if getattr(conn, 'use_streams', None) is None:
+            self.message.emit(
+                "This controller's firmware does not take a planned stream (it is older than "
+                "1.2): every move starts and ends at rest. Update the firmware for smooth motion.")
+        st = self._wait_at_rest(6.0)
+        if st is None:
+            return
+        planner.arc_tolerance = ARC_TOLERANCE_OLD_MM
+        planner.begin_run(st['position_steps'], st['spindle_state'], st['coolant_state'])
+        if not self._check_program(lines):
+            return
+        self._skip_to_start(lines, st['position_steps'])
         last_progress_time = time.monotonic()
+        ended = False
 
         for idx in range(self.start_line, total):
             if self._is_stop_requested():
-                break
+                return
             self._wait_if_paused()
-            if self._is_stop_requested():
-                break
+            if self._is_stop_requested() or self._controller_fault():
+                return
 
             line: GCodeLine = lines[idx]
-
             if line.is_empty or line.is_comment:
                 continue
 
-            # Apply feed override via planner (affects segment duration)
-            if self.planner is not None:
-                self.planner.feed_override_pct = self._feed_override_func()
+            # Feed override (affects segment duration)
+            planner.feed_override_pct = self._feed_override_func()
+            self._reading = idx
 
-            # Convert to motion segments
-            try:
-                segments = self.planner.process_line(line)
-            except Exception as exc:
-                logger.warning("Planner error at line %d: %s", idx + 1, exc)
-                continue
-
-            # Send IO control if spindle/coolant changed (M3/M4/M5/M7/M8/M9)
-            if getattr(self.planner, '_io_changed', False):
-                self.planner._io_changed = False
-                sp_dir = self.planner.spindle_dir
-                sp_rpm = int(self.planner.spindle_speed)
-                cool = self.planner.coolant_state
-                try:
-                    self.connection.set_io(
-                        spindle_state=sp_dir,
-                        spindle_rpm=sp_rpm,
-                        coolant_state=cool,
-                    )
-                    self.io_changed.emit(sp_dir, sp_rpm, cool)
-                except Exception as exc:
-                    logger.warning("IO control error: %s", exc)
-
-            # Send each segment, pacing to keep buffer at target level
-            for segment in segments:
-                if self._is_stop_requested():
-                    return
-
-                # Wait if buffer is full enough
-                self._pace_wifi_buffer(BUFFER_TARGET)
-                if self._is_stop_requested():
-                    return
-
-                try:
-                    self.connection.send_motion_segments([segment])
-                except Exception as exc:
-                    self.error_occurred.emit(f"Send error at line {idx + 1}: {exc}")
-                    return
-
-                # Always yield CPU after each segment so UI stays responsive
-                time.sleep(0.002)
+            for action in planner.interpret(line):
+                kind = action[0]
+                if kind == 'move':
+                    segment = planner.old_segment(action[1], action[2], action[3])
+                    if segment is None:
+                        continue
+                    # Wait if buffer is full enough
+                    if not self._pace_wifi_buffer(BUFFER_TARGET):
+                        return
+                    try:
+                        conn.send_motion_segments([segment])
+                    except Exception as exc:
+                        self.error_occurred.emit(f"Send error at line {idx + 1}: {exc}")
+                        return
+                    self._t_sent = time.monotonic()
+                    # Always yield CPU after each segment so UI stays responsive
+                    time.sleep(0.002)
+                elif kind == 'end':
+                    ended = True
+                    break
+                else:
+                    # Switching, a dwell, a pause: when what was sent has been played
+                    if self._wait_at_rest() is None:
+                        return
+                    if kind == 'io':
+                        if not self._switch(action[1], action[2], action[3]):
+                            return
+                    elif kind == 'dwell':
+                        if not self._sleep(action[1]):
+                            return
+                    else:
+                        self._pause_by_program(action[1])
+                        self._wait_if_paused()
+                        st = self._wait_at_rest(6.0)
+                        if st is None:
+                            return
+                        # (it may have been jogged meanwhile, and its zero set anew)
+                        self._take_work_offset()
+                        planner.resync(st['position_steps'])
+            if ended:
+                break
 
             # Throttle UI updates to ~4/sec
             now = time.monotonic()
@@ -331,13 +594,104 @@ class _SenderWorker(QObject):
                 if line.cleaned:
                     self.line_sent.emit(idx + 1, line.cleaned)
 
-        if not self._is_stop_requested():
+        st = self._wait_at_rest()
+        if st is None:
+            return
+        self.progress_updated.emit(total, total)
+        want = [(p + SUBSTEP // 2) >> 8 for p in planner.machine_position]
+        got = list(st['position_steps'])
+        if got != want:
+            # (these segments are not numbered: one lost on the way is not sent again)
+            self.error_occurred.emit(
+                "The program has been sent, but the machine is not where the program ends "
+                "(%s): motion was lost on the way to the controller. Check the work and the "
+                "zero before going on." % self._steps_out(want, got))
+        else:
             self.completed.emit()
 
-    def _pace_wifi_buffer(self, target_fill: int):
-        """Wait until the buffer has room. Uses available slot count
-        from status reports rather than percentage."""
+    def _controller_fault(self) -> bool:
+        """True, and the error said, if the controller is in alarm or E-stop."""
+        _count, st = self.connection.wait_status(0, 0.0)
+        if st is not None and st['state_id'] in (MachineState.ALARM, MachineState.ESTOP):
+            self.error_occurred.emit("Program stopped: %s" % MotionStream._fault_text(st))
+            return True
+        return False
+
+    def _wait_at_rest(self, timeout=None):
+        """Wait until everything sent has been played and the machine stands.
+        Returns the status report that shows it; None if the program is not to
+        go on (stopped, or the controller in alarm - the error has been said)."""
+        conn = self.connection
+        end = None if timeout is None else time.monotonic() + timeout
+        seen, calm = 0, 0
+        while True:
+            if self._is_stop_requested():
+                return None
+            count, st = conn.wait_status(seen, 0.1)
+            now = time.monotonic()
+            if st is not None and count != seen:
+                seen = count
+                if st['state_id'] in (MachineState.ALARM, MachineState.ESTOP):
+                    self.error_occurred.emit("Program stopped: %s" % MotionStream._fault_text(st))
+                    return None
+                # (a report made well after the last segment was sent: it has taken it in)
+                rest = (st['state_id'] == MachineState.IDLE and not (st['flags'] & STATUS_MOTION_ACTIVE)
+                        and st['time'] - self._t_sent > 0.25)
+                calm = calm + 1 if rest else 0
+                if calm >= 2:
+                    return st
+            elif st is None or now - st['time'] > 3.0:
+                self.error_occurred.emit("Program stopped: no status report from the controller. "
+                                         "Is the link down?")
+                return None
+            if end is not None and now > end:
+                self.error_occurred.emit("The controller is not at rest (%s): the program was not "
+                                         "started." % (st['state'] if st else "no status report"))
+                return None
+
+    def _switch(self, spindle: int, rpm: int, coolant: int) -> bool:
+        """Switch spindle and coolant, and see in the status report that it was done."""
+        conn = self.connection
+        end = time.monotonic() + 3.0
+        seen, sent = 0, 0.0
         while not self._is_stop_requested():
+            now = time.monotonic()
+            if now - sent >= 0.15:
+                conn.set_io(spindle_state=spindle, spindle_rpm=rpm, coolant_state=coolant)
+                if not sent:
+                    conn.set_io(spindle_state=spindle, spindle_rpm=rpm, coolant_state=coolant)
+                    seen = conn.wait_status(0, 0.0)[0]
+                sent = now
+            count, st = conn.wait_status(seen, 0.1)
+            if st is not None and count != seen:
+                seen = count
+                if st['spindle_state'] == spindle and st['coolant_state'] == coolant:
+                    self.io_changed.emit(spindle, rpm, coolant)
+                    return True
+            if now > end:
+                self.error_occurred.emit("Program stopped: the controller did not switch the "
+                                         "spindle and coolant as the program asked.")
+                return False
+        return False
+
+    def _sleep(self, seconds: float) -> bool:
+        """A dwell.  False if Stop was pressed in it."""
+        end = time.monotonic() + seconds
+        while True:
+            if self._is_stop_requested():
+                return False
+            left = end - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(left, 0.02))
+
+    def _pace_wifi_buffer(self, target_fill: int) -> bool:
+        """Wait until the buffer has room. Uses available slot count
+        from status reports rather than percentage.  False if the program
+        is not to go on (stopped, or the controller in alarm)."""
+        while not self._is_stop_requested():
+            if self._controller_fault():
+                return False
             try:
                 avail = self.connection._last_buffer_available
                 total = self.connection._last_buffer_total
@@ -348,10 +702,11 @@ class _SenderWorker(QObject):
             # Buffer has room if available slots > (total - target)
             used = total - avail
             if used < target_fill:
-                return
+                return True
 
             # Buffer is full enough, wait for controller to consume segments
             time.sleep(0.025)
+        return False
 
     @staticmethod
     def _apply_feed_override(text: str, original_f: float, override_pct: int) -> str:
@@ -383,6 +738,7 @@ class GCodeSender(QObject):
     error_occurred = pyqtSignal(str)
     io_changed = pyqtSignal(int, int, int)   # spindle_state, spindle_rpm, coolant
     state_changed = pyqtSignal(str)
+    message = pyqtSignal(str)                 # something for the operator to read
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -392,6 +748,13 @@ class GCodeSender(QObject):
         self.state = SenderState.IDLE
         self.feed_override = 100  # percent
         self.planner = None  # set externally for WiFi mode
+        # For WiFi mode: gives the work zero in machine coordinates (six mm
+        # values) when a program starts, and again after a pause the program
+        # asked for
+        self.work_offset_func = None
+        # True while the program stands in a pause it asked for itself (M0,
+        # M6): the machine is at rest with nothing queued, and may be jogged
+        self.at_program_pause = False
 
         self._worker: _SenderWorker | None = None
         self._worker_thread: QThread | None = None
@@ -447,6 +810,7 @@ class GCodeSender(QObject):
             return
 
         self.current_line = from_line
+        self.at_program_pause = False
         self._set_state(SenderState.RUNNING)
 
         # Create worker and thread
@@ -457,6 +821,7 @@ class GCodeSender(QObject):
             start_line=from_line,
             feed_override_func=lambda: self.feed_override,
             planner=self.planner,
+            work_offset_func=self.work_offset_func,
         )
         self._worker.moveToThread(self._worker_thread)
 
@@ -466,6 +831,8 @@ class GCodeSender(QObject):
         self._worker.completed.connect(self._on_completed)
         self._worker.error_occurred.connect(self._on_error)
         self._worker.io_changed.connect(self.io_changed)
+        self._worker.message.connect(self.message)
+        self._worker.program_paused.connect(self._on_program_paused)
 
         self._worker_thread.started.connect(self._worker.run)
         self._worker_thread.start()
@@ -482,6 +849,7 @@ class GCodeSender(QObject):
         """Resume sending after pause."""
         if self.state != SenderState.PAUSED:
             return
+        self.at_program_pause = False
         self._set_state(SenderState.RUNNING)
         if self._worker:
             self._worker.request_resume()
@@ -497,6 +865,7 @@ class GCodeSender(QObject):
             self._worker.request_stop()
 
         self._cleanup_thread()
+        self.at_program_pause = False
         self._set_state(SenderState.IDLE)
 
     def set_feed_override(self, percent: int):
@@ -522,14 +891,26 @@ class GCodeSender(QObject):
     def _on_line_sent(self, line_num: int, text: str):
         self.line_sent.emit(line_num, text)
 
+    def _on_program_paused(self, text: str):
+        """The program stands in a pause of its own (M0, M6)."""
+        if self.state != SenderState.RUNNING:
+            return
+        self.at_program_pause = True
+        self._set_state(SenderState.PAUSED)
+        self.message.emit(
+            "%s. The machine is at rest: it can be jogged and its zero set. "
+            "Run goes on from where it then stands." % text)
+
     def _on_completed(self):
         self._cleanup_thread()
+        self.at_program_pause = False
         self._set_state(SenderState.IDLE)
         self.completed.emit()
 
     def _on_error(self, message: str):
         logger.error("Sender error: %s", message)
         self._cleanup_thread()
+        self.at_program_pause = False
         self._set_state(SenderState.IDLE)
         self.error_occurred.emit(message)
 

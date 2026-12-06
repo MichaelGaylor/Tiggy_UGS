@@ -7,6 +7,7 @@ connection backends, the G-code sender, and the motion planner.
 
 import os
 import sys
+import time
 import logging
 
 from PyQt6.QtWidgets import (
@@ -27,7 +28,7 @@ from gui.status_bar_widget import StatusBarWidget
 from gui.visualizer_widget import VisualizerWidget
 
 from core.gcode_parser import parse_file
-from core.gcode_sender import GCodeSender
+from core.gcode_sender import GCodeSender, SenderState
 from core.planner import MotionPlanner
 
 from connection.wifi_packet import WiFiPacketConnection
@@ -566,6 +567,10 @@ class MainWindow(QMainWindow):
         self.gcode_file = None           # Current loaded GCodeFile
         self.work_offsets = [0.0] * 6    # Work coordinate offsets
         self.last_status = {}
+        self._spindle_rpm_asked = 0      # the spindle speed last asked for (the status has the measured one)
+        self._refused_at = {}            # when a jog or homing was last refused (a program running)
+        # A program is run from the work zero as it stands when Run is pressed
+        self.gcode_sender.work_offset_func = lambda: list(self.work_offsets)
 
         # Settings persistence
         self.settings = QSettings("Tiggy", "TiggyUGS")
@@ -890,6 +895,8 @@ class MainWindow(QMainWindow):
         self.gcode_sender.completed.connect(self._on_send_completed)
         self.gcode_sender.error_occurred.connect(self.console_widget.append_error)
         self.gcode_sender.state_changed.connect(self._on_sender_state_changed)
+        self.gcode_sender.message.connect(self.console_widget.append_info)
+        self.gcode_sender.io_changed.connect(self._on_program_io)
 
     # ================================================================
     # Connection signal management
@@ -1028,15 +1035,30 @@ class MainWindow(QMainWindow):
         self._auto_zero_on_connect = True
 
     def _configure_planner_from_device(self):
-        """Read steps_per_mm from a WiFi Packet device and configure planner."""
+        """Give the planner the machine as the WiFi Packet controller has it
+        set up: steps/mm, maximum rate and acceleration of each axis."""
         if not isinstance(self.connection, WiFiPacketConnection):
             return
-        steps = list(self.connection.steps_per_mm)
-        self.planner.configure(steps_per_mm=steps)
+        conn = self.connection
+        if not conn.settings_read:
+            self.console_widget.append_error(
+                "The machine's settings could not be read from the controller: "
+                "programs will not be run. Disconnect and connect again.")
+            return
+        steps = list(conn.steps_per_mm)
+        self.planner.configure(steps_per_mm=steps, max_rate=conn.max_rate,
+                               acceleration=conn.acceleration)
         self.console_widget.append_info(
             f"Planner configured: steps/mm = "
             f"[{', '.join(f'{s:.1f}' for s in steps)}]"
         )
+        if conn.supports_streams:
+            self.console_widget.append_info(
+                "Programs are planned across their moves and sent as a timed stream.")
+        else:
+            self.console_widget.append_info(
+                "This controller's firmware is older than 1.2: every move of a program "
+                "starts and ends at rest. Update the firmware for smooth motion.")
 
     def _on_disconnected(self):
         """Handle disconnection."""
@@ -1167,8 +1189,9 @@ class MainWindow(QMainWindow):
 
     def _on_pause(self):
         """Pause G-code sending and issue feed hold."""
+        running = self.gcode_sender.state == SenderState.RUNNING
         self.gcode_sender.pause()
-        if self.connection and self.connection.is_connected:
+        if running and self.connection and self.connection.is_connected:
             self.connection.feed_hold()
 
     def _on_stop(self):
@@ -1208,6 +1231,25 @@ class MainWindow(QMainWindow):
         """Sender state changed."""
         self.control_widget.update_state(state_str)
 
+    def _on_program_io(self, spindle_state, rpm, coolant_state):
+        """The program switched the spindle or coolant."""
+        self._spindle_rpm_asked = rpm
+
+    def _program_in_the_way(self, what):
+        """True (and said in the console) if a program is running or held: the
+        machine is not to be moved by hand then, for the program would go on
+        from where it believes the machine to be.  In a pause the program
+        asked for itself (M0, M6) it may be: Run then starts from where the
+        machine stands."""
+        if self.gcode_sender.state == SenderState.IDLE or self.gcode_sender.at_program_pause:
+            return False
+        # (said once, not for every repeat of a held key)
+        now = time.monotonic()
+        if now - self._refused_at.get(what, 0.0) > 2.0:
+            self._refused_at[what] = now
+            self.console_widget.append_info(f"A program is running: stop it before {what}.")
+        return True
+
     # ================================================================
     # Event handlers - jog
     # ================================================================
@@ -1219,6 +1261,8 @@ class MainWindow(QMainWindow):
         step_size == 0: continuous mode - use firmware jog command.
         """
         if not self.connection or not self.connection.is_connected:
+            return
+        if self._program_in_the_way("jogging"):
             return
 
         # Check machine state before jogging
@@ -1239,12 +1283,15 @@ class MainWindow(QMainWindow):
             if steps == 0:
                 return
             duration_us = max(1000, int(abs(steps) / max(speed_stps, 1) * 1_000_000))
+            # (the axis's own acceleration, as the controller has it set)
+            accel = self.connection.acceleration[axis] if (
+                axis < 6 and self.connection.settings_read) else 0
             seg = {
                 'steps': [(steps if i == axis else 0) for i in range(6)],
                 'duration_us': duration_us,
                 'entry_speed_sqr': 0,
                 'exit_speed_sqr': 0,
-                'acceleration': min(int(5000 * 100), 0xFFFFFFFF),
+                'acceleration': min(int((accel or 5000) * 100), 0xFFFFFFFF),
                 'segment_id': 0,
                 'flags': 0x0A,  # LAST | EXACT_STOP
             }
@@ -1263,6 +1310,8 @@ class MainWindow(QMainWindow):
 
     def _on_home_requested(self, axis):
         """Handle home request from the jog widget."""
+        if self._program_in_the_way("homing"):
+            return
         if self.connection and self.connection.is_connected:
             # axis == -1 means home all, otherwise create a bitmask
             if axis < 0:
@@ -1278,6 +1327,7 @@ class MainWindow(QMainWindow):
         """Handle spindle state change from control widget."""
         if self.connection and self.connection.is_connected:
             coolant = self.last_status.get("coolant_state", 0)
+            self._spindle_rpm_asked = rpm
             self.connection.set_io(
                 spindle_state=state, spindle_rpm=rpm, coolant_state=coolant
             )
@@ -1286,7 +1336,9 @@ class MainWindow(QMainWindow):
         """Handle coolant state change from control widget."""
         if self.connection and self.connection.is_connected:
             sp_state = self.last_status.get("spindle_state", 0)
-            sp_rpm = self.last_status.get("spindle_rpm", 0)
+            # (the speed that was asked for: the status report has the one
+            # measured at the spindle, which is 0 on a machine with no sensor)
+            sp_rpm = self._spindle_rpm_asked
             self.connection.set_io(
                 spindle_state=sp_state, spindle_rpm=sp_rpm, coolant_state=state
             )
