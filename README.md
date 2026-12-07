@@ -1,5 +1,16 @@
 # TiggyUGS - Universal G-Code Sender
 
+> **This program is no longer developed.** The repository is kept for reference: there will be no fixes and no new releases, and issues are not followed.
+>
+> To run a [Tiggy WiFi CNC Controller](https://github.com/MichaelGaylor/Tiggy_Wifi_Controller), use a Grbl sender such as [Universal Gcode Sender](https://github.com/winder/Universal-G-Code-Sender) with the controller's own G-code mode (WiFi, TCP port 23, or USB), or Mach3 or LinuxCNC. The controller's repository says how.
+>
+> The one release, `V1.0-Alpha`, has two faults that were never put right in a release:
+>
+> - when it starts it closes every other program it finds using port 58428, Mach3 with the Tiggy plug-in among them;
+> - in the WiFi Packet mode every line of a program is a move from rest to rest, so a program of short moves stops after each one.
+>
+> Both are put right on the branch [`packet-lookahead`](https://github.com/MichaelGaylor/Tiggy_UGS/tree/packet-lookahead). That work was tested against the controller's simulator only, never on a machine, and was not released.
+
 A full-featured Universal G-Code Sender for CNC machines, built with Python and PyQt6. Designed for the Tiggy WiFi CNC Controller but also supports standard GRBL controllers via serial and WiFi.
 
 ![TiggyUGS Screenshot](https://github.com/MichaelGaylor/Tiggy_UGS/blob/main/resources/screenshot.png?raw=true)
